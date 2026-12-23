@@ -1,6 +1,9 @@
+import { parseSync } from 'oxc-parser'
 import { describe, expect, it } from 'vitest'
 import {
+  RUNTIME_BRIDGE_ID,
   generateRuntimeBridgeCode,
+  importRuntimeBridge,
   injectRuntimeBridge,
   wireRuntimeBridgeChannels,
 } from '../src/runtime-bridge'
@@ -75,6 +78,35 @@ describe('injectRuntimeBridge', () => {
     const id =
       '/repo/node_modules/@tanstack/devtools-event-client/dist/esm/foo.js'
     expect(injectRuntimeBridge('export const y = 2', id, 'ssr')).toBeUndefined()
+  })
+})
+
+describe('importRuntimeBridge', () => {
+  const parse = (code: string) => parseSync('app.js', code).program
+  const bridge = `import '${RUNTIME_BRIDGE_ID}';`
+
+  it('imports the bridge first, adds no line and does not parse', () => {
+    const result = importRuntimeBridge(`import 'a'\nrun()\n`, () => {
+      throw new Error('parsed')
+    })
+    expect(result?.code).toBe(`${bridge}import 'a'\nrun()\n`)
+    expect(result?.map.mappings).not.toBe('')
+  })
+
+  it.each([
+    ['a hashbang', '#!/usr/bin/env node\n'],
+    ['a hashbang with CRLF', '#!/usr/bin/env node\r\n'],
+    ['a directive', `'use server';\n`],
+    ['a directive without a semicolon', `"use client"\n`],
+    ['comments', `/* é */ // 'use no'\n'use server' /* b */\n`],
+    ['several directives', `#!/bin/x\r\n'use strict'\r\n"use server"\r\n`],
+  ])('goes behind %s', (_, prologue) => {
+    const result = importRuntimeBridge(`${prologue}import 'a'`, parse)
+    expect(result?.code).toBe(`${prologue}${bridge}import 'a'`)
+  })
+
+  it('skips a module without statements', () => {
+    expect(importRuntimeBridge(`'use server'`, parse)).toBeUndefined()
   })
 })
 
