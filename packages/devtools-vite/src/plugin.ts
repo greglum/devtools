@@ -1,5 +1,6 @@
 import {
   DEFAULT_EDITOR_CONFIG,
+  RUNTIME_BRIDGE_ID,
   TANSTACK_DEVTOOLS_PACKAGES,
   addPluginToDevtools,
   addSourceToJsx,
@@ -7,8 +8,10 @@ import {
   emitOutdatedDeps,
   enhanceConsoleLog,
   generateConsolePipeCode,
+  generateRuntimeBridgeCode,
   handleDevToolsRequest,
   handleOpenSource,
+  importRuntimeBridge,
   injectPluginIntoFile,
   injectRuntimeBridge,
   installPackage,
@@ -21,6 +24,7 @@ import {
 import { devtoolsEventClient } from '@tanstack/devtools-client'
 import { ServerEventBus } from '@tanstack/devtools-event-bus/server'
 import chalk from 'chalk'
+import { isRunnableDevEnvironment } from 'vite'
 import type { ServerResponse } from 'node:http'
 import type {
   ConsoleLevel,
@@ -676,6 +680,49 @@ export const devtools = (args?: TanStackDevtoolsViteConfig): Array<Plugin> => {
             id,
             (this as any).environment?.name as string | undefined,
           )
+        },
+      },
+    },
+    {
+      // Covers an event client that Vite externalizes, which the hook above
+      // never sees. `post` lets other plugins see directives such as
+      // 'use client' before the import goes in front of them.
+      name: '@tanstack/devtools:runtime-bridge-import',
+      enforce: 'post',
+      apply(config, { command }) {
+        return (
+          serverBusEnabled &&
+          config.mode === 'development' &&
+          command === 'serve'
+        )
+      },
+      resolveId(id) {
+        return id === RUNTIME_BRIDGE_ID ? `\0${id}` : undefined
+      },
+      load(id) {
+        return id === `\0${RUNTIME_BRIDGE_ID}`
+          ? generateRuntimeBridgeCode()
+          : undefined
+      },
+      transform: {
+        filter: {
+          id: {
+            include: /\.[cm]?[jt]sx?(?:$|\?)/,
+            exclude: [/node_modules/, /^\0/],
+          },
+        },
+        handler(code, id) {
+          if (
+            !/\.[cm]?[jt]sx?(?:$|\?)/.test(id) ||
+            id.includes('node_modules') ||
+            id.startsWith('\0') ||
+            this.environment.config.consumer !== 'server' ||
+            // Runs in the Vite process and shares its event target.
+            (this.environment.mode === 'dev' &&
+              isRunnableDevEnvironment(this.environment))
+          )
+            return
+          return importRuntimeBridge(code)
         },
       },
     },

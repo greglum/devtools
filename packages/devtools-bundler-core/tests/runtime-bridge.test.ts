@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
+  RUNTIME_BRIDGE_ID,
   generateRuntimeBridgeCode,
+  importRuntimeBridge,
   injectRuntimeBridge,
   wireRuntimeBridgeChannels,
 } from '../src/runtime-bridge'
@@ -75,6 +77,21 @@ describe('injectRuntimeBridge', () => {
     const id =
       '/repo/node_modules/@tanstack/devtools-event-client/dist/esm/foo.js'
     expect(injectRuntimeBridge('export const y = 2', id, 'ssr')).toBeUndefined()
+  })
+})
+
+describe('importRuntimeBridge', () => {
+  it('imports the bridge first and adds no line', () => {
+    const { code, map } = importRuntimeBridge(`import 'a'\nrun()\n`)
+    expect(code).toBe(`import '${RUNTIME_BRIDGE_ID}';import 'a'\nrun()\n`)
+    expect(map.mappings).not.toBe('')
+  })
+
+  it('keeps a hashbang first', () => {
+    const { code } = importRuntimeBridge(`#!/usr/bin/env node\nrun()\n`)
+    expect(code).toBe(
+      `#!/usr/bin/env node\nimport '${RUNTIME_BRIDGE_ID}';run()\n`,
+    )
   })
 })
 
