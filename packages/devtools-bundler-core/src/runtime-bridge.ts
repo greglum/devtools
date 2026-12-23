@@ -1,8 +1,11 @@
+import MagicString from 'magic-string'
+
 /**
  * Worker-side bridge for isolated server runtimes (Nitro v3 worker, Cloudflare workerd).
  *
- * Injected into the `@tanstack/devtools-event-client` module ONLY in non-client
- * (server) environments during dev. At module-eval time it gives the isolated
+ * Installed ONLY in non-client (server) environments during dev: injected into
+ * `@tanstack/devtools-event-client` when the bundler transforms it, and imported
+ * by app modules (`importRuntimeBridge`). At module-eval time it gives the isolated
  * runtime a real `globalThis.__TANSTACK_EVENT_TARGET__` (so the unchanged
  * `EventClient` uses it instead of a throwaway target) and bridges that target to
  * the Vite dev process over the framework plugin's existing HMR HotChannel.
@@ -34,10 +37,18 @@ export function generateRuntimeBridgeCode(): string {
     });
 
     // Vite dev server -> worker listeners.
-    import.meta.hot.on('tsd:to-client', function (event) {
+    import.meta.hot.data.tsdToClient = function (event) {
       target.dispatchEvent(new CustomEvent(event.type, { detail: event }));
       target.dispatchEvent(new CustomEvent('tanstack-devtools-global', { detail: event }));
-    });
+    };
+  }
+
+  // A reload evaluates this again and can drop the listener. Only the runner
+  // that installed the target has it in its data, so events arrive once.
+  var toClient = import.meta.hot.data.tsdToClient;
+  if (toClient) {
+    import.meta.hot.off('tsd:to-client', toClient);
+    import.meta.hot.on('tsd:to-client', toClient);
   }
 })();
 `
@@ -62,6 +73,34 @@ export function injectRuntimeBridge(
   if (!environmentName || environmentName === 'client') return undefined
   if (!isEventClientModule(id, code)) return undefined
   return `${code}\n${generateRuntimeBridgeCode()}`
+}
+
+export const RUNTIME_BRIDGE_ID = 'virtual:tanstack-devtools/runtime-bridge'
+
+/**
+ * Imports the bridge, served as `RUNTIME_BRIDGE_ID`, from an app module.
+ *
+ * Vite externalizes an installed event client on the server, so it loads natively
+ * and `injectRuntimeBridge` never sees it. The import goes before all others
+ * because an `EventClient` that emits before the target exists never connects.
+ * It stays behind a hashbang and directives such as 'use server'.
+ */
+export function importRuntimeBridge(
+  code: string,
+  parse: (code: string) => {
+    body: Array<{ start: number; directive?: string | null }>
+  },
+) {
+  let start: number | undefined = 0
+  // A module with a hashbang or a directive starts with it, or with a comment.
+  if (/^\s*(?:['"]|#!|\/[/*])/.test(code)) {
+    start = parse(code).body.find((node) => !node.directive)?.start
+  }
+  // Nothing to run.
+  if (start === undefined) return
+  const s = new MagicString(code)
+  s.appendLeft(start, `import '${RUNTIME_BRIDGE_ID}';`)
+  return { code: s.toString(), map: s.generateMap({ hires: 'boundary' }) }
 }
 
 interface BridgeHotChannel {

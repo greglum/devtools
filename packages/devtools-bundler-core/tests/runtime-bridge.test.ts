@@ -1,6 +1,9 @@
+import { parseSync } from 'oxc-parser'
 import { describe, expect, it } from 'vitest'
 import {
+  RUNTIME_BRIDGE_ID,
   generateRuntimeBridgeCode,
+  importRuntimeBridge,
   injectRuntimeBridge,
   wireRuntimeBridgeChannels,
 } from '../src/runtime-bridge'
@@ -33,6 +36,47 @@ describe('generateRuntimeBridgeCode', () => {
 
   it('has no external imports', () => {
     expect(generateRuntimeBridgeCode()).not.toContain('import ')
+  })
+})
+
+describe('runtime bridge listener after a reload', () => {
+  // Vite before 8.4 drops a module's listeners when it evaluates it again.
+  it.each([
+    ['drops', true],
+    ['keeps', false],
+  ])('delivers each event once when Vite %s listeners', (_, drops) => {
+    const originalTarget = globalThis.__TANSTACK_EVENT_TARGET__
+    globalThis.__TANSTACK_EVENT_TARGET__ = null
+    let listeners: Array<(event: unknown) => void> = []
+    const hot = {
+      data: {},
+      send: () => {},
+      on: (_event: string, cb: () => void) => listeners.push(cb),
+      off: (_event: string, cb: () => void) => {
+        listeners = listeners.filter((l) => l !== cb)
+      },
+    }
+    const evaluate = new Function(
+      'hot',
+      generateRuntimeBridgeCode().replaceAll('import.meta', '({ hot })'),
+    )
+    try {
+      evaluate(hot)
+      const received: Array<unknown> = []
+      globalThis.__TANSTACK_EVENT_TARGET__!.addEventListener('q:foo', (e) =>
+        received.push((e as CustomEvent).detail),
+      )
+      if (drops) listeners = []
+      evaluate(hot)
+      // Another runner in the same worker did not install the target.
+      evaluate({ ...hot, data: {} })
+
+      const event = { type: 'q:foo' }
+      listeners.forEach((l) => l(event))
+      expect(received).toStrictEqual([event])
+    } finally {
+      globalThis.__TANSTACK_EVENT_TARGET__ = originalTarget
+    }
   })
 })
 
@@ -75,6 +119,35 @@ describe('injectRuntimeBridge', () => {
     const id =
       '/repo/node_modules/@tanstack/devtools-event-client/dist/esm/foo.js'
     expect(injectRuntimeBridge('export const y = 2', id, 'ssr')).toBeUndefined()
+  })
+})
+
+describe('importRuntimeBridge', () => {
+  const parse = (code: string) => parseSync('app.js', code).program
+  const bridge = `import '${RUNTIME_BRIDGE_ID}';`
+
+  it('imports the bridge first, adds no line and does not parse', () => {
+    const result = importRuntimeBridge(`import 'a'\nrun()\n`, () => {
+      throw new Error('parsed')
+    })
+    expect(result?.code).toBe(`${bridge}import 'a'\nrun()\n`)
+    expect(result?.map.mappings).not.toBe('')
+  })
+
+  it.each([
+    ['a hashbang', '#!/usr/bin/env node\n'],
+    ['a hashbang with CRLF', '#!/usr/bin/env node\r\n'],
+    ['a directive', `'use server';\n`],
+    ['a directive without a semicolon', `"use client"\n`],
+    ['comments', `/* é */ // 'use no'\n'use server' /* b */\n`],
+    ['several directives', `#!/bin/x\r\n'use strict'\r\n"use server"\r\n`],
+  ])('goes behind %s', (_, prologue) => {
+    const result = importRuntimeBridge(`${prologue}import 'a'`, parse)
+    expect(result?.code).toBe(`${prologue}${bridge}import 'a'`)
+  })
+
+  it('skips a module without statements', () => {
+    expect(importRuntimeBridge(`'use server'`, parse)).toBeUndefined()
   })
 })
 
