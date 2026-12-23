@@ -7,7 +7,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite dev --port 4176 --strictPort",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test && EXTERNAL_EVENT_CLIENT=1 playwright test"
   },
   "dependencies": {
     "@tanstack/devtools-e2e": "workspace:*",
