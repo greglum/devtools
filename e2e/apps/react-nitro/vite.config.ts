@@ -9,4 +9,9 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   plugins: [devtools(), nitro(), tanstackStart(), viteReact()],
   server: { port: 4176, strictPort: true },
+  // Vite transforms the linked event client. It externalizes an installed one,
+  // which the Nitro worker then loads natively. `test:e2e` covers both.
+  ssr: process.env.EXTERNAL_EVENT_CLIENT
+    ? { external: ['@tanstack/devtools-event-client'] }
+    : {},
 })

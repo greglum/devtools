@@ -301,6 +301,42 @@ describe('transform hook filters', () => {
       expect(passes(id, code)).toBe(false)
     })
   })
+
+  describe('runtime-bridge-import', () => {
+    const { passes, handler } = transformHook(
+      plugins,
+      '@tanstack/devtools:runtime-bridge-import',
+    )
+    const isolated = {
+      environment: { mode: 'dev', config: { consumer: 'server' } },
+    }
+    const code = 'export const a = 1'
+
+    it.each([
+      '/app/src/router.tsx',
+      '/app/src/routes/index.tsx?tsr-split=component',
+      '/app/src/api.ts?tss-serverfn-split',
+      '/app/src/data.ts?inline',
+      '/app/node_modules_backup/entry.ts',
+    ])('runs on %s', (id) => {
+      expect(handler.call(isolated, code, id)).toBeDefined()
+      expect(passes(id, code)).toBe(true)
+    })
+
+    it.each([
+      '/app/node_modules/lib/index.js',
+      'C:\\app\\node_modules\\lib\\index.js',
+      '\0virtual.js',
+      '/app/src/data.json',
+      '/app/src/data.ts?raw',
+      '/app/src/data.ts?url',
+      '/app/src/job.ts?worker&inline',
+      '/app/src/job.ts?v=1&sharedworker',
+    ])('skips %s', (id) => {
+      expect(handler.call(isolated, code, id)).toBeUndefined()
+      expect(passes(id, code)).toBe(false)
+    })
+  })
 })
 
 describe('transform hook filters in a Vite dev server', () => {
