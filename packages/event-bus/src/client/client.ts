@@ -134,7 +134,7 @@ export class ClientEventBus {
     connectToServerBus = false,
   }: ClientEventBusConfig = {}) {
     this.#debug = debug
-    this.#broadcastChannel = new BroadcastChannel('tanstack-devtools')
+    this.#broadcastChannel = null
     this.#eventSource = null
     this.#port = port
     this.#host = host
@@ -142,9 +142,6 @@ export class ClientEventBus {
     this.#socket = null
     this.#connectToServerBus = connectToServerBus
     this.#eventTarget = this.getGlobalTarget()
-    this.#broadcastChannel.onmessage = (e) => {
-      this.emitToClients(parseWithBigInt(e.data), true)
-    }
     this.debugLog('Initializing client event bus')
   }
 
@@ -210,9 +207,10 @@ export class ClientEventBus {
     }
   }
   /**
-   * Starts relaying events dispatched on `window` and answering the connection requests of event
-   * clients. Also connects to the dev server if `connectToServerBus` is set, using a WebSocket, or
-   * server-sent events if creating the WebSocket throws. Does nothing when there is no `window`.
+   * Starts relaying events dispatched on `window`, opens the `BroadcastChannel` for cross-tab sync,
+   * and answers the connection requests of event clients. Also connects to the dev server if
+   * `connectToServerBus` is set, using a WebSocket, or server-sent events if creating the WebSocket
+   * throws. Does nothing when there is no `window`.
    */
   start() {
     this.debugLog('Starting client event bus')
@@ -231,10 +229,16 @@ export class ClientEventBus {
       'tanstack-connect',
       this.#connectFunction,
     )
+    if (!this.#broadcastChannel && typeof BroadcastChannel !== 'undefined') {
+      this.#broadcastChannel = new BroadcastChannel('tanstack-devtools')
+      this.#broadcastChannel.onmessage = (e) => {
+        this.emitToClients(parseWithBigInt(e.data), true)
+      }
+    }
   }
   /**
-   * Stops relaying events dispatched on `window` and closes the connection to the dev server. Events
-   * still waiting for that connection to open are dropped.
+   * Stops relaying events dispatched on `window`, closes the `BroadcastChannel`, and closes the
+   * connection to the dev server. Events still waiting for that connection to open are dropped.
    */
   stop() {
     this.debugLog('Stopping client event bus')
@@ -249,6 +253,11 @@ export class ClientEventBus {
       'tanstack-connect',
       this.#connectFunction,
     )
+    if (this.#broadcastChannel) {
+      this.#broadcastChannel.onmessage = null
+      this.#broadcastChannel.close()
+      this.#broadcastChannel = null
+    }
     this.#eventSource?.close()
     this.#socket?.close()
     this.#socket = null

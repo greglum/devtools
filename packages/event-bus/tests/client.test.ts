@@ -2,17 +2,45 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ClientEventBus } from '../src/client/client'
 
-// Stub BroadcastChannel since it's not available in test environment
-vi.stubGlobal(
-  'BroadcastChannel',
-  class {
-    postMessage = vi.fn<BroadcastChannel['postMessage']>()
-    addEventListener = vi.fn<BroadcastChannel['addEventListener']>()
-    removeEventListener = vi.fn<BroadcastChannel['removeEventListener']>()
-    close = vi.fn<BroadcastChannel['close']>()
-    onmessage: any = null
-  },
-)
+// Spec-faithful BroadcastChannel mock where postMessage delivers to other open
+// channels with the same name (including channels created in the same tab)
+const mockBroadcastChannelInstances: Array<MockBroadcastChannel> = []
+const openBroadcastChannels = new Map<string, Set<MockBroadcastChannel>>()
+
+class MockBroadcastChannel {
+  name: string
+  closed = false
+  onmessage: ((event: MessageEvent) => void) | null = null
+  addEventListener = vi.fn<BroadcastChannel['addEventListener']>()
+  removeEventListener = vi.fn<BroadcastChannel['removeEventListener']>()
+  postMessage = vi.fn<BroadcastChannel['postMessage']>((data: unknown) => {
+    if (this.closed) {
+      throw new DOMException('Channel is closed', 'InvalidStateError')
+    }
+    const peers = openBroadcastChannels.get(this.name)
+    if (!peers) return
+    for (const peer of [...peers]) {
+      if (peer !== this && !peer.closed) {
+        peer.onmessage?.(new MessageEvent('message', { data }))
+      }
+    }
+  })
+  close = vi.fn<BroadcastChannel['close']>(() => {
+    this.closed = true
+    openBroadcastChannels.get(this.name)?.delete(this)
+  })
+
+  constructor(name: string) {
+    this.name = name
+    let peers = openBroadcastChannels.get(name)
+    if (!peers) {
+      peers = new Set()
+      openBroadcastChannels.set(name, peers)
+    }
+    peers.add(this)
+    mockBroadcastChannelInstances.push(this)
+  }
+}
 
 // Track WebSocket and EventSource constructor calls
 const mockWebSocketInstances: Array<any> = []
@@ -84,9 +112,15 @@ describe('ClientEventBus', () => {
   beforeEach(() => {
     mockWebSocketInstances.length = 0
     mockEventSourceInstances.length = 0
+    mockBroadcastChannelInstances.length = 0
+    openBroadcastChannels.clear()
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel)
     vi.stubGlobal('WebSocket', createMockWebSocketClass())
     vi.stubGlobal('EventSource', createMockEventSourceClass())
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({}))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn<typeof fetch>().mockResolvedValue({} as Response),
+    )
   })
 
   afterEach(() => {
@@ -504,6 +538,236 @@ describe('ClientEventBus', () => {
       bus.stop()
 
       expect(mockEventSourceInstances[0].close).toHaveBeenCalledWith()
+    })
+  })
+
+  describe('BroadcastChannel lifecycle', () => {
+    it('should not deliver duplicate same-tab events after stop and remount', () => {
+      const bus1 = new ClientEventBus()
+      bus1.start()
+      bus1.stop()
+
+      const bus2 = new ClientEventBus()
+      bus2.start()
+
+      const specificHandler = vi.fn<(event: Event) => void>()
+      const globalHandler = vi.fn<(event: Event) => void>()
+      window.addEventListener('test:remount', specificHandler)
+      window.addEventListener('tanstack-devtools-global', globalHandler)
+
+      try {
+        window.dispatchEvent(
+          new CustomEvent('tanstack-dispatch-event', {
+            detail: { type: 'test:remount', payload: { count: 1 } },
+          }),
+        )
+
+        expect(specificHandler).toHaveBeenCalledTimes(1)
+        expect(globalHandler).toHaveBeenCalledTimes(1)
+      } finally {
+        window.removeEventListener('test:remount', specificHandler)
+        window.removeEventListener('tanstack-devtools-global', globalHandler)
+        bus2.stop()
+      }
+    })
+
+    it('should close BroadcastChannel on stop and ignore subsequent cross-tab messages', () => {
+      const bus = new ClientEventBus()
+      bus.start()
+      const channel = mockBroadcastChannelInstances[0]!
+      const otherTab = new MockBroadcastChannel('tanstack-devtools')
+
+      const specificHandler = vi.fn<(event: Event) => void>()
+      const globalHandler = vi.fn<(event: Event) => void>()
+      window.addEventListener('test:cross-tab', specificHandler)
+      window.addEventListener('tanstack-devtools-global', globalHandler)
+
+      try {
+        bus.stop()
+
+        expect(channel.close).toHaveBeenCalledTimes(1)
+        expect(channel.onmessage).toBeNull()
+
+        otherTab.postMessage(
+          JSON.stringify({
+            type: 'test:cross-tab',
+            payload: { from: 'other-tab' },
+          }),
+        )
+
+        expect(specificHandler).not.toHaveBeenCalled()
+        expect(globalHandler).not.toHaveBeenCalled()
+      } finally {
+        otherTab.close()
+        window.removeEventListener('test:cross-tab', specificHandler)
+        window.removeEventListener('tanstack-devtools-global', globalHandler)
+      }
+    })
+
+    it('should reopen BroadcastChannel when start is called again after stop', () => {
+      const bus = new ClientEventBus()
+      bus.start()
+      const firstChannel = mockBroadcastChannelInstances[0]!
+      bus.stop()
+
+      bus.start()
+      expect(mockBroadcastChannelInstances).toHaveLength(2)
+      const secondChannel = mockBroadcastChannelInstances[1]!
+      expect(firstChannel.closed).toBe(true)
+      expect(secondChannel.closed).toBe(false)
+
+      const otherTab = new MockBroadcastChannel('tanstack-devtools')
+      const receivedByOtherTab = vi.fn<(event: MessageEvent) => void>()
+      otherTab.onmessage = receivedByOtherTab
+
+      const receivedInTab = vi.fn<(event: Event) => void>()
+      window.addEventListener('test:reopen', receivedInTab)
+
+      try {
+        // Outgoing event after restart reaches other tabs and fires once locally
+        window.dispatchEvent(
+          new CustomEvent('tanstack-dispatch-event', {
+            detail: { type: 'test:reopen', payload: { dir: 'out' } },
+          }),
+        )
+        expect(receivedInTab).toHaveBeenCalledTimes(1)
+        expect(receivedByOtherTab).toHaveBeenCalledTimes(1)
+
+        // Incoming event from another tab after restart reaches local listeners once
+        otherTab.postMessage(
+          JSON.stringify({ type: 'test:reopen', payload: { dir: 'in' } }),
+        )
+        expect(receivedInTab).toHaveBeenCalledTimes(2)
+      } finally {
+        otherTab.close()
+        window.removeEventListener('test:reopen', receivedInTab)
+        bus.stop()
+      }
+    })
+
+    it('should not leak a second BroadcastChannel when start is called twice', () => {
+      const bus = new ClientEventBus()
+      bus.start()
+      bus.start()
+
+      expect(mockBroadcastChannelInstances).toHaveLength(1)
+
+      const handler = vi.fn<(event: Event) => void>()
+      window.addEventListener('test:double-start', handler)
+
+      try {
+        window.dispatchEvent(
+          new CustomEvent('tanstack-dispatch-event', {
+            detail: { type: 'test:double-start', payload: {} },
+          }),
+        )
+        expect(handler).toHaveBeenCalledTimes(1)
+      } finally {
+        window.removeEventListener('test:double-start', handler)
+        bus.stop()
+      }
+
+      expect(mockBroadcastChannelInstances[0]!.close).toHaveBeenCalledTimes(1)
+    })
+
+    it('should sync events across tabs without echoing incoming BroadcastChannel messages', () => {
+      const bus = new ClientEventBus()
+      bus.start()
+      const busChannel = mockBroadcastChannelInstances[0]!
+      const otherTab = new MockBroadcastChannel('tanstack-devtools')
+      const otherTabHandler = vi.fn<(event: MessageEvent) => void>()
+      otherTab.onmessage = otherTabHandler
+
+      const specificHandler = vi.fn<(event: Event) => void>()
+      const globalHandler = vi.fn<(event: Event) => void>()
+      window.addEventListener('test:sync', specificHandler)
+      window.addEventListener('tanstack-devtools-global', globalHandler)
+
+      try {
+        // Outgoing event reaches other tab
+        window.dispatchEvent(
+          new CustomEvent('tanstack-dispatch-event', {
+            detail: { type: 'test:sync', payload: { step: 1 } },
+          }),
+        )
+        expect(otherTabHandler).toHaveBeenCalledTimes(1)
+        expect(otherTabHandler.mock.calls[0]![0].data).toBe(
+          JSON.stringify({ type: 'test:sync', payload: { step: 1 } }),
+        )
+
+        busChannel.postMessage.mockClear()
+        otherTabHandler.mockClear()
+
+        // Incoming event from other tab dispatches locally and does not echo back
+        otherTab.postMessage(
+          JSON.stringify({ type: 'test:sync', payload: { step: 2 } }),
+        )
+        expect(specificHandler).toHaveBeenCalledTimes(2)
+        expect(globalHandler).toHaveBeenCalledTimes(2)
+        expect(busChannel.postMessage).not.toHaveBeenCalled()
+        expect(otherTabHandler).not.toHaveBeenCalled()
+      } finally {
+        otherTab.close()
+        window.removeEventListener('test:sync', specificHandler)
+        window.removeEventListener('tanstack-devtools-global', globalHandler)
+        bus.stop()
+      }
+    })
+
+    it('should not open BroadcastChannel before start is called', () => {
+      const bus = new ClientEventBus()
+      expect(mockBroadcastChannelInstances).toHaveLength(0)
+
+      const otherTab = new MockBroadcastChannel('tanstack-devtools')
+      const handler = vi.fn<(event: Event) => void>()
+      window.addEventListener('test:before-start', handler)
+
+      try {
+        otherTab.postMessage(
+          JSON.stringify({ type: 'test:before-start', payload: {} }),
+        )
+        expect(handler).not.toHaveBeenCalled()
+        bus.stop()
+      } finally {
+        otherTab.close()
+        window.removeEventListener('test:before-start', handler)
+      }
+    })
+
+    it('should work when BroadcastChannel is undefined', () => {
+      vi.stubGlobal('BroadcastChannel', undefined)
+
+      const bus = new ClientEventBus()
+      bus.start()
+
+      const handler = vi.fn<(event: Event) => void>()
+      window.addEventListener('test:no-bc', handler)
+
+      try {
+        window.dispatchEvent(
+          new CustomEvent('tanstack-dispatch-event', {
+            detail: { type: 'test:no-bc', payload: { ok: true } },
+          }),
+        )
+        expect(handler).toHaveBeenCalledTimes(1)
+      } finally {
+        window.removeEventListener('test:no-bc', handler)
+        bus.stop()
+      }
+    })
+
+    it('should not open BroadcastChannel when window is undefined', () => {
+      const originalWindow = globalThis.window
+      vi.stubGlobal('window', undefined)
+
+      try {
+        const bus = new ClientEventBus()
+        bus.start()
+        bus.stop()
+        expect(mockBroadcastChannelInstances).toHaveLength(0)
+      } finally {
+        vi.stubGlobal('window', originalWindow)
+      }
     })
   })
 })
