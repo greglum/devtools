@@ -230,9 +230,14 @@ export class ClientEventBus {
       this.#connectFunction,
     )
     if (!this.#broadcastChannel && typeof BroadcastChannel !== 'undefined') {
-      this.#broadcastChannel = new BroadcastChannel('tanstack-devtools')
-      this.#broadcastChannel.onmessage = (e) => {
-        this.emitToClients(parseWithBigInt(e.data), true)
+      try {
+        const channel = new BroadcastChannel('tanstack-devtools')
+        channel.onmessage = (e) => {
+          this.emitToClients(parseWithBigInt(e.data), true)
+        }
+        this.#broadcastChannel = channel
+      } catch {
+        this.#broadcastChannel = null
       }
     }
   }
@@ -253,16 +258,17 @@ export class ClientEventBus {
       'tanstack-connect',
       this.#connectFunction,
     )
-    if (this.#broadcastChannel) {
-      this.#broadcastChannel.onmessage = null
-      this.#broadcastChannel.close()
-      this.#broadcastChannel = null
-    }
     this.#eventSource?.close()
     this.#socket?.close()
     this.#socket = null
     this.#eventSource = null
     this.#pendingServerEvents = []
+    const channel = this.#broadcastChannel
+    this.#broadcastChannel = null
+    if (channel) {
+      channel.onmessage = null
+      channel.close()
+    }
   }
   private getGlobalTarget() {
     if (typeof window !== 'undefined') {
