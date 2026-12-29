@@ -166,9 +166,13 @@ export const installPackage = async (
     }
 
     // Package managers are `.cmd` shims on Windows, which start only through
-    // a shell. PACKAGE_SPEC keeps shell syntax out of the command there.
+    // a shell. PACKAGE_SPEC keeps shell syntax out of the command there, and
+    // quoting arguments with `^` prevents cmd.exe from treating it as an escape.
     if (process.platform === 'win32') {
-      exec([command, ...args].join(' '), onDone)
+      const windowsArgs = args.map((arg) =>
+        arg.includes('^') ? `"${arg}"` : arg,
+      )
+      exec([command, ...windowsArgs].join(' '), onDone)
     } else {
       execFile(command, args, onDone)
     }
